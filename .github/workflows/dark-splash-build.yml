@@ -27,7 +27,6 @@ concurrency:
 
 env:
   UPSTREAM: super-productivity/super-productivity
-  DARK_COLOR: '#131314'
 
 jobs:
   check:
@@ -97,36 +96,66 @@ jobs:
           log-accepted-android-sdk-licenses: true
           packages: 'platform-tools platforms;android-36 build-tools;35.0.0'
 
-      # ---- THE PATCH: dark splash + dark window background (never committed) ----
+      # ---- THE PATCH: dark splash, self-updating ----
+      # Copies the app's OWN dark-mode splash colors (values-night) over the light ones,
+      # for windowBackground and every color with "splash" in its name. New or renamed
+      # splash colors upstream are picked up automatically; the build only fails if
+      # upstream stops defining the splash this way.
       - name: Apply dark splash patch
         run: |
-          set -euo pipefail
-          f=android/app/src/main/res/values/colors.xml
-          grep -n 'name="windowBackground"' "$f"
-          sed -i -E "s|(<color name=\"windowBackground\">)#[0-9A-Fa-f]{6,8}(</color>)|\1${DARK_COLOR}\2|" "$f"
-          grep -q "name=\"windowBackground\">${DARK_COLOR}<" "$f" \
-            || { echo "::error::patch did not apply - upstream changed colors.xml"; exit 1; }
-          grep -n 'name="windowBackground"' "$f"
-          
-      - name: Get my patch files
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
-        with:
-          path: my-patches
+          python3 - <<'PY'
+          """Make the Android launch splash dark regardless of the phone's system theme.
 
-      - name: Apply splash start-page colour patch
-        run: git apply my-patches/splash-start-page-accent.patch
+          Instead of hard-coding colors, this copies the app's OWN dark-mode values
+          (res/values-night/colors.xml) into the default ones (res/values/colors.xml)
+          for every splash-related color: windowBackground plus any color whose name
+          contains "splash". If upstream adds or renames a splash color, its dark
+          version is picked up automatically.
+          """
+          import re
+          import sys
 
-      - name: Give my build its own package name
-        run: |
-          set -euo pipefail
-          new="com.superproductivity.superproductivity.dark"
-          g=android/app/build.gradle
-          sed -i -E "s|applicationId \"com\.superproductivity\.superproductivity\"|applicationId \"${new}\"|" "$g"
-          grep -q "applicationId \"${new}\"" "$g" || { echo "::error::applicationId not changed"; exit 1; }
-          x=android/app/src/main/res/xml
-          sed -i "s|android:targetPackage=\"com.superproductivity.superproductivity\"|android:targetPackage=\"${new}\"|" "$x/shortcuts.xml"
-          sed -i "s|com.superproductivity.superproductivity_preferences.xml|${new}_preferences.xml|" "$x/backup_rules.xml" "$x/data_extraction_rules.xml"
-          
+          base = sys.argv[1] if len(sys.argv) > 1 else "android/app/src/main/res"
+          day_path = base + "/values/colors.xml"
+          night_path = base + "/values-night/colors.xml"
+
+          COLOR_RE = re.compile(r'(<color\s+name="([^"]+)"\s*>)([^<]*)(</color>)')
+
+
+          def wanted(name):
+              return name == "windowBackground" or "splash" in name.lower()
+
+
+          with open(night_path, encoding="utf-8") as f:
+              night = {m.group(2): m.group(3).strip() for m in COLOR_RE.finditer(f.read())}
+          with open(day_path, encoding="utf-8") as f:
+              day = f.read()
+
+          changed = []
+
+
+          def swap(m):
+              name, value = m.group(2), m.group(3).strip()
+              if wanted(name) and name in night and night[name] != value:
+                  changed.append(f"{name}: {value} -> {night[name]}")
+                  return m.group(1) + night[name] + m.group(4)
+              return m.group(0)
+
+
+          patched = COLOR_RE.sub(swap, day)
+
+          if "windowBackground" not in night:
+              sys.exit("::error::values-night/colors.xml has no windowBackground - upstream changed how the splash is defined")
+          if not changed and not re.search(r'name="windowBackground"\s*>\s*' + re.escape(night["windowBackground"]), day):
+              sys.exit("::error::nothing was patched - upstream changed colors.xml")
+
+          with open(day_path, "w", encoding="utf-8") as f:
+              f.write(patched)
+          print("Dark splash patch applied:")
+          for c in changed:
+              print("  " + c)
+          PY
+
       - name: Install npm packages
         run: npm i
 
@@ -168,7 +197,7 @@ jobs:
           FILE: ${{ steps.apk.outputs.file }}
         run: |
           set -euo pipefail
-          notes="Super Productivity ${TAG} with a dark Android splash (windowBackground ${DARK_COLOR}). Built from upstream tag ${TAG}: https://github.com/${UPSTREAM}/releases/tag/${TAG}"
+          notes="Super Productivity ${TAG} with a dark Android splash (the app's own dark-mode splash colors). Built from upstream tag ${TAG}: https://github.com/${UPSTREAM}/releases/tag/${TAG}"
           if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload "$TAG" "$FILE" --clobber --repo "${{ github.repository }}"
           else
